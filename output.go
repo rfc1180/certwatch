@@ -1,14 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+)
+
+const (
+	ansiReset  = "\x1b[0m"
+	ansiRed    = "\x1b[31m"
+	ansiGreen  = "\x1b[32m"
+	ansiYellow = "\x1b[33m"
 )
 
 var statusLabels = map[string]string{
@@ -16,6 +25,42 @@ var statusLabels = map[string]string{
 	StatusWarn:  "⚠ WARN",
 	StatusFail:  "✗ FAIL",
 	StatusError: "✗ ERR",
+}
+
+var statusColors = map[string]string{
+	StatusOK:    ansiGreen,
+	StatusWarn:  ansiYellow,
+	StatusFail:  ansiRed,
+	StatusError: ansiRed,
+}
+
+// ColorEnabled reports whether ANSI color output should be used for w.
+// Color is disabled when NO_COLOR is set to a non-empty value, TERM is "dumb",
+// or w is not an interactive terminal.
+func ColorEnabled(w io.Writer) bool {
+	return colorEnabled(isTerminalWriter(w))
+}
+
+func colorEnabled(isTTY bool) bool {
+	if !isTTY {
+		return false
+	}
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	if os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	return true
+}
+
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
 }
 
 // ExitCode returns 0 (OK / WARN without --strict), 1 (FAIL or ERROR), or 2 (WARN with --strict).
@@ -37,7 +82,17 @@ func ExitCode(results []Result, strict bool) int {
 
 // WriteTable writes results as an aligned human-readable terminal table.
 func WriteTable(w io.Writer, results []Result) error {
-	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	return writeTable(w, results, ColorEnabled(w))
+}
+
+func writeTable(w io.Writer, results []Result, useColor bool) error {
+	var buf bytes.Buffer
+	dst := w
+	if useColor {
+		dst = &buf
+	}
+
+	tw := tabwriter.NewWriter(dst, 0, 4, 2, ' ', 0)
 	if _, err := fmt.Fprintln(tw, "STATUS\tTARGET\tSUBJECT\tISSUER\tTLS\tEXPIRES\tDAYS\tCHAIN\tNOTES"); err != nil {
 		return err
 	}
@@ -66,7 +121,54 @@ func WriteTable(w io.Writer, results []Result) error {
 		}
 	}
 
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if !useColor {
+		return nil
+	}
+	_, err := io.WriteString(w, colorizeTable(buf.String()))
+	return err
+}
+
+func colorizeTable(plain string) string {
+	var b strings.Builder
+	b.Grow(len(plain) + 64)
+	for i, line := range strings.SplitAfter(plain, "\n") {
+		if i > 0 {
+			for status, label := range statusLabels {
+				if strings.HasPrefix(line, label) {
+					if color := statusColors[status]; color != "" {
+						line = color + label + ansiReset + line[len(label):]
+					}
+					break
+				}
+			}
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+// WriteQuiet writes a compact one-line summary per target for scripts and cron jobs:
+// "<host> <status> <days>d <issuer>" (or "<host> ERROR - <error>" on connection errors).
+func WriteQuiet(w io.Writer, results []Result) error {
+	for _, r := range results {
+		host := r.Target
+		if host == "" {
+			host = r.Host
+		}
+		var err error
+		if r.Status == StatusError {
+			_, err = fmt.Fprintf(w, "%s %s - %s\n", host, r.Status, orDash(r.Error))
+		} else {
+			_, err = fmt.Fprintf(w, "%s %s %dd %s\n", host, r.Status, r.DaysRemaining, orDash(r.Issuer))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // WriteJSON writes results as a formatted JSON array.

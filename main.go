@@ -27,6 +27,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		strict      bool
 		jsonOut     bool
 		csvOut      bool
+		quiet       bool
 		showVersion bool
 	)
 
@@ -38,6 +39,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.BoolVar(&strict, "strict", false, "exit with code 2 when warnings are present")
 	fs.BoolVar(&jsonOut, "json", false, "output results as JSON")
 	fs.BoolVar(&csvOut, "csv", false, "output results as CSV")
+	fs.BoolVar(&quiet, "quiet", false, "output compact one-line summary per target")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 
 	fs.Usage = func() {
@@ -56,8 +58,18 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, version)
 		return 0
 	}
-	if jsonOut && csvOut {
-		fmt.Fprintln(stderr, "error: --json and --csv cannot be used together")
+	formats := 0
+	if jsonOut {
+		formats++
+	}
+	if csvOut {
+		formats++
+	}
+	if quiet {
+		formats++
+	}
+	if formats > 1 {
+		fmt.Fprintln(stderr, "error: --json, --csv, and --quiet cannot be used together")
 		return 1
 	}
 
@@ -74,10 +86,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	results := InspectAll(context.Background(), targets, cfg)
 
 	write := WriteTable
-	if jsonOut {
+	switch {
+	case jsonOut:
 		write = WriteJSON
-	} else if csvOut {
+	case csvOut:
 		write = WriteCSV
+	case quiet:
+		write = WriteQuiet
 	}
 	if err := write(stdout, results); err != nil {
 		fmt.Fprintf(stderr, "error writing output: %v\n", err)
