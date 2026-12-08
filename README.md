@@ -1,5 +1,8 @@
 # certwatch
 
+[![CI](https://github.com/rfc1180/certwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/rfc1180/certwatch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A zero-dependency Go CLI to audit TLS/SSL certificates, chains, and expiry dates in bulk.
 
 ```text
@@ -19,6 +22,8 @@ STATUS  TARGET                SUBJECT              ISSUER        TLS      EXPIRE
 - **CI / monitoring ready** — configurable `--warn-days`, `--fail-days`, and `--strict` exit codes, plus `--json` and `--csv` output.
 
 ## Install
+
+Download a prebuilt macOS/Linux binary from [GitHub Releases](https://github.com/rfc1180/certwatch/releases/latest), or install with Go:
 
 ```sh
 go install github.com/rfc1180/certwatch@latest
@@ -72,6 +77,11 @@ certwatch --file prod-domains.txt --warn-days 30 --fail-days 14 --strict
 | `0` | All targets `OK` (or `WARN` only when `--strict` is not set) |
 | `1` | One or more targets failed, expired, had a hostname mismatch, or errored |
 | `2` | One or more targets returned `WARN` with `--strict` enabled |
+
+## Related
+
+- [httpprobe](https://github.com/rfc1180/httpprobe) — concurrent HTTP/API latency profiler & CI SLA gate
+- [mailcheck](https://github.com/rfc1180/mailcheck) — email deliverability DNS auditor (MX, SPF, DKIM, DMARC, PTR)
 
 ## License
 
