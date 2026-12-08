@@ -26,6 +26,10 @@ STATUS  TARGET                SUBJECT              ISSUER        TLS      EXPIRE
 Download a prebuilt macOS/Linux binary from [GitHub Releases](https://github.com/rfc1180/certwatch/releases/latest), or install with Go:
 
 ```sh
+# Homebrew (macOS / Linux)
+brew install rfc1180/tap/certwatch
+
+# Or Go
 go install github.com/rfc1180/certwatch@latest
 ```
 
