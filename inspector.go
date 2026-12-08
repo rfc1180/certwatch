@@ -63,12 +63,12 @@ type Result struct {
 
 // ParseTarget normalizes a domain, host:port, IP:port, or URL into a Target.
 func ParseTarget(raw string) (Target, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
 		return Target{}, errors.New("empty target")
 	}
 
-	// Strip URL scheme and path if provided (e.g. https://example.com:8443/path).
+	s := raw
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil {
@@ -78,20 +78,15 @@ func ParseTarget(raw string) (Target, error) {
 			return Target{}, fmt.Errorf("missing host in %q", raw)
 		}
 		s = u.Host
-	} else if idx := strings.IndexByte(s, '/'); idx != -1 {
-		s = s[:idx]
+	} else {
+		s, _, _ = strings.Cut(s, "/")
 	}
 
-	var host, port string
-	if h, p, err := net.SplitHostPort(s); err == nil {
-		host = h
-		port = p
-	} else {
-		// Bare IPv6 address in brackets without port, e.g. [::1]
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		host = s
 		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
-			host = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
-		} else {
-			host = s
+			host = s[1 : len(s)-1]
 		}
 		port = "443"
 	}
@@ -105,12 +100,7 @@ func ParseTarget(raw string) (Target, error) {
 		port = "443"
 	}
 
-	return Target{
-		Raw:  strings.TrimSpace(raw),
-		Host: host,
-		Port: port,
-		Addr: net.JoinHostPort(host, port),
-	}, nil
+	return Target{Raw: raw, Host: host, Port: port, Addr: net.JoinHostPort(host, port)}, nil
 }
 
 // InspectAll inspects all targets concurrently while preserving input order.
@@ -118,29 +108,16 @@ func InspectAll(ctx context.Context, rawTargets []string, cfg InspectConfig) []R
 	if len(rawTargets) == 0 {
 		return nil
 	}
-	concurrency := cfg.Concurrency
-	if concurrency <= 0 {
-		concurrency = 1
-	}
-	if concurrency > len(rawTargets) {
-		concurrency = len(rawTargets)
-	}
 
+	sem := make(chan struct{}, min(max(cfg.Concurrency, 1), len(rawTargets)))
 	results := make([]Result, len(rawTargets))
-	jobs := make(chan int, len(rawTargets))
-	for i := range rawTargets {
-		jobs <- i
-	}
-	close(jobs)
-
 	var wg sync.WaitGroup
-	wg.Add(concurrency)
-	for w := 0; w < concurrency; w++ {
+	for i, raw := range rawTargets {
+		wg.Add(1)
+		sem <- struct{}{}
 		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				results[idx] = Inspect(ctx, rawTargets[idx], cfg)
-			}
+			defer func() { <-sem; wg.Done() }()
+			results[i] = Inspect(ctx, raw, cfg)
 		}()
 	}
 	wg.Wait()
@@ -151,11 +128,7 @@ func InspectAll(ctx context.Context, rawTargets []string, cfg InspectConfig) []R
 func Inspect(ctx context.Context, rawTarget string, cfg InspectConfig) Result {
 	target, err := ParseTarget(rawTarget)
 	if err != nil {
-		return Result{
-			Target: rawTarget,
-			Status: StatusError,
-			Error:  err.Error(),
-		}
+		return Result{Target: rawTarget, Status: StatusError, Error: err.Error()}
 	}
 
 	timeout := cfg.Timeout
@@ -167,51 +140,31 @@ func Inspect(ctx context.Context, rawTarget string, cfg InspectConfig) Result {
 		nowFn = time.Now
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	// Do not send IP literals in SNI per RFC 6066.
 	serverName := target.Host
 	if net.ParseIP(target.Host) != nil {
 		serverName = ""
 	}
 
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{
-			Timeout: timeout,
-		},
+		NetDialer: &net.Dialer{Timeout: timeout},
 		Config: &tls.Config{
 			ServerName:         serverName,
-			InsecureSkipVerify: true, // Always inspect even expired/self-signed/mismatched certs.
+			InsecureSkipVerify: true, // Always inspect expired, self-signed, or mismatched certs.
 			MinVersion:         tls.VersionTLS10,
 		},
 	}
 
 	conn, err := dialer.DialContext(dialCtx, "tcp", target.Addr)
 	if err != nil {
-		return Result{
-			Target: target.Raw,
-			Host:   target.Host,
-			Port:   target.Port,
-			Status: StatusError,
-			Error:  err.Error(),
-		}
+		return Result{Target: target.Raw, Host: target.Host, Port: target.Port, Status: StatusError, Error: err.Error()}
 	}
 	defer conn.Close()
 
-	tlsConn, ok := conn.(*tls.Conn)
-	if !ok {
-		return Result{
-			Target: target.Raw,
-			Host:   target.Host,
-			Port:   target.Port,
-			Status: StatusError,
-			Error:  "unexpected non-TLS connection",
-		}
-	}
-
-	state := tlsConn.ConnectionState()
-	return EvaluateState(target, state, nowFn().UTC(), cfg.WarnDays, cfg.FailDays)
+	return EvaluateState(target, conn.(*tls.Conn).ConnectionState(), nowFn().UTC(), cfg.WarnDays, cfg.FailDays)
 }
 
 // EvaluateState extracts certificate metadata and determines health status.
@@ -220,11 +173,12 @@ func EvaluateState(target Target, state tls.ConnectionState, now time.Time, warn
 		Target:      target.Raw,
 		Host:        target.Host,
 		Port:        target.Port,
-		TLSVersion:  tlsVersionName(state.Version),
 		CipherSuite: tls.CipherSuiteName(state.CipherSuite),
 		ChainLength: len(state.PeerCertificates),
 	}
-
+	if state.Version != 0 {
+		res.TLSVersion = tls.VersionName(state.Version)
+	}
 	if len(state.PeerCertificates) == 0 {
 		res.Status = StatusError
 		res.Error = "server presented no certificates"
@@ -232,64 +186,41 @@ func EvaluateState(target Target, state tls.ConnectionState, now time.Time, warn
 	}
 
 	leaf := state.PeerCertificates[0]
-	notBefore := leaf.NotBefore.UTC()
-	notAfter := leaf.NotAfter.UTC()
+	notBefore, notAfter := leaf.NotBefore.UTC(), leaf.NotAfter.UTC()
 
 	res.SubjectCN = leaf.Subject.CommonName
 	res.SANs = extractSANs(leaf)
 	res.Issuer = formatIssuer(leaf)
 	res.NotBefore = &notBefore
 	res.NotAfter = &notAfter
+	res.DaysRemaining = int(math.Floor(notAfter.Sub(now).Hours() / 24))
+	res.Expired = now.After(notAfter)
+	res.SelfSigned = isSelfSigned(leaf)
+	res.HostnameMismatch = leaf.VerifyHostname(target.Host) != nil
 
-	remaining := notAfter.Sub(now)
-	res.DaysRemaining = int(math.Floor(remaining.Hours() / 24.0))
-
-	if now.After(notAfter) {
-		res.Expired = true
-	}
-
-	if isSelfSigned(leaf) {
-		res.SelfSigned = true
-	}
-
-	if err := leaf.VerifyHostname(target.Host); err != nil {
-		res.HostnameMismatch = true
-	}
-
-	hasFail := false
-	hasWarn := false
-
-	if res.Expired {
-		hasFail = true
-		res.Issues = append(res.Issues, "expired")
-	} else if now.Before(notBefore) {
-		hasFail = true
-		res.Issues = append(res.Issues, "not yet valid")
-	} else if res.DaysRemaining <= failDays {
-		hasFail = true
-		res.Issues = append(res.Issues, fmt.Sprintf("expires in %dd (<= %dd)", res.DaysRemaining, failDays))
-	} else if res.DaysRemaining <= warnDays {
-		hasWarn = true
-		res.Issues = append(res.Issues, fmt.Sprintf("expires in %dd (<= %dd)", res.DaysRemaining, warnDays))
-	}
-
-	if res.HostnameMismatch {
-		hasFail = true
-		res.Issues = append(res.Issues, "hostname mismatch")
-	}
-
-	if res.SelfSigned {
-		hasWarn = true
-		res.Issues = append(res.Issues, "self-signed")
+	res.Status = StatusOK
+	addIssue := func(status, msg string) {
+		if status == StatusFail || res.Status != StatusFail {
+			res.Status = status
+		}
+		res.Issues = append(res.Issues, msg)
 	}
 
 	switch {
-	case hasFail:
-		res.Status = StatusFail
-	case hasWarn:
-		res.Status = StatusWarn
-	default:
-		res.Status = StatusOK
+	case res.Expired:
+		addIssue(StatusFail, "expired")
+	case now.Before(notBefore):
+		addIssue(StatusFail, "not yet valid")
+	case res.DaysRemaining <= failDays:
+		addIssue(StatusFail, fmt.Sprintf("expires in %dd (<= %dd)", res.DaysRemaining, failDays))
+	case res.DaysRemaining <= warnDays:
+		addIssue(StatusWarn, fmt.Sprintf("expires in %dd (<= %dd)", res.DaysRemaining, warnDays))
+	}
+	if res.HostnameMismatch {
+		addIssue(StatusFail, "hostname mismatch")
+	}
+	if res.SelfSigned {
+		addIssue(StatusWarn, "self-signed")
 	}
 
 	return res
@@ -315,26 +246,6 @@ func formatIssuer(cert *x509.Certificate) string {
 }
 
 func isSelfSigned(cert *x509.Certificate) bool {
-	if !bytes.Equal(cert.RawIssuer, cert.RawSubject) {
-		return false
-	}
-	return cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
-}
-
-func tlsVersionName(v uint16) string {
-	switch v {
-	case tls.VersionTLS10:
-		return "TLS 1.0"
-	case tls.VersionTLS11:
-		return "TLS 1.1"
-	case tls.VersionTLS12:
-		return "TLS 1.2"
-	case tls.VersionTLS13:
-		return "TLS 1.3"
-	default:
-		if v == 0 {
-			return ""
-		}
-		return fmt.Sprintf("0x%04x", v)
-	}
+	return bytes.Equal(cert.RawIssuer, cert.RawSubject) &&
+		cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
 }

@@ -23,10 +23,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	var (
 		filePath    string
-		concurrency int
-		timeout     time.Duration
-		warnDays    int
-		failDays    int
+		cfg         InspectConfig
 		strict      bool
 		jsonOut     bool
 		csvOut      bool
@@ -34,24 +31,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	)
 
 	fs.StringVar(&filePath, "file", "", "read targets from file (one per line, '-' for stdin)")
-	fs.IntVar(&concurrency, "concurrency", 10, "maximum concurrent TLS connections")
-	fs.DurationVar(&timeout, "timeout", 10*time.Second, "per-target dial and handshake timeout")
-	fs.IntVar(&warnDays, "warn-days", 30, "warn when certificate expires within this many days")
-	fs.IntVar(&failDays, "fail-days", 14, "fail when certificate expires within this many days")
+	fs.IntVar(&cfg.Concurrency, "concurrency", 10, "maximum concurrent TLS connections")
+	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Second, "per-target dial and handshake timeout")
+	fs.IntVar(&cfg.WarnDays, "warn-days", 30, "warn when certificate expires within this many days")
+	fs.IntVar(&cfg.FailDays, "fail-days", 14, "fail when certificate expires within this many days")
 	fs.BoolVar(&strict, "strict", false, "exit with code 2 when warnings are present")
 	fs.BoolVar(&jsonOut, "json", false, "output results as JSON")
 	fs.BoolVar(&csvOut, "csv", false, "output results as CSV")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: certwatch [flags] [host[:port] ...]\n\n")
-		fmt.Fprintf(stderr, "Audit TLS/SSL certificates, chains, and expiry dates concurrently.\n\n")
-		fmt.Fprintf(stderr, "Flags:\n")
+		fmt.Fprint(stderr, "Usage: certwatch [flags] [host[:port] ...]\n\nAudit TLS/SSL certificates, chains, and expiry dates concurrently.\n\nFlags:\n")
 		fs.PrintDefaults()
-		fmt.Fprintf(stderr, "\nExit codes:\n")
-		fmt.Fprintf(stderr, "  0  All targets OK (or warnings only without --strict)\n")
-		fmt.Fprintf(stderr, "  1  One or more targets failed, expired, or errored\n")
-		fmt.Fprintf(stderr, "  2  One or more targets warned with --strict enabled\n")
+		fmt.Fprint(stderr, "\nExit codes:\n  0  All targets OK (or warnings only without --strict)\n  1  One or more targets failed, expired, or errored\n  2  One or more targets warned with --strict enabled\n")
 	}
 
 	if err := fs.Parse(args); err != nil {
@@ -60,12 +52,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
-
 	if showVersion {
 		fmt.Fprintln(stdout, version)
 		return 0
 	}
-
 	if jsonOut && csvOut {
 		fmt.Fprintln(stderr, "error: --json and --csv cannot be used together")
 		return 1
@@ -76,32 +66,21 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
-
 	if len(targets) == 0 {
 		fs.Usage()
 		return 1
 	}
 
-	cfg := InspectConfig{
-		Timeout:     timeout,
-		Concurrency: concurrency,
-		WarnDays:    warnDays,
-		FailDays:    failDays,
-	}
-
 	results := InspectAll(context.Background(), targets, cfg)
 
-	var writeErr error
-	switch {
-	case jsonOut:
-		writeErr = WriteJSON(stdout, results)
-	case csvOut:
-		writeErr = WriteCSV(stdout, results)
-	default:
-		writeErr = WriteTable(stdout, results)
+	write := WriteTable
+	if jsonOut {
+		write = WriteJSON
+	} else if csvOut {
+		write = WriteCSV
 	}
-	if writeErr != nil {
-		fmt.Fprintf(stderr, "error writing output: %v\n", writeErr)
+	if err := write(stdout, results); err != nil {
+		fmt.Fprintf(stderr, "error writing output: %v\n", err)
 		return 1
 	}
 
@@ -110,38 +89,34 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func collectTargets(positional []string, filePath string, stdin io.Reader) ([]string, error) {
 	var targets []string
-
 	for _, arg := range positional {
 		if s := strings.TrimSpace(arg); s != "" {
 			targets = append(targets, s)
 		}
 	}
 
-	if filePath != "" {
-		var r io.Reader
-		if filePath == "-" {
-			r = stdin
-		} else {
-			f, err := os.Open(filePath)
-			if err != nil {
-				return nil, fmt.Errorf("reading %s: %w", filePath, err)
-			}
-			defer f.Close()
-			r = f
-		}
-		fromFile, err := readTargets(r)
+	var extra io.Reader
+	switch {
+	case filePath == "-":
+		extra = stdin
+	case filePath != "":
+		f, err := os.Open(filePath)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("reading %s: %w", filePath, err)
 		}
-		targets = append(targets, fromFile...)
-	} else if len(targets) == 0 && stdin != nil && !isTerminal(stdin) {
-		fromStdin, err := readTargets(stdin)
-		if err != nil {
-			return nil, err
-		}
-		targets = append(targets, fromStdin...)
+		defer f.Close()
+		extra = f
+	case len(targets) == 0 && stdin != nil && !isTerminal(stdin):
+		extra = stdin
 	}
 
+	if extra != nil {
+		fromReader, err := readTargets(extra)
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, fromReader...)
+	}
 	return targets, nil
 }
 
@@ -153,15 +128,11 @@ func readTargets(r io.Reader) ([]string, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// Allow inline comments separated by whitespace.
 		if fields := strings.Fields(line); len(fields) > 0 {
 			targets = append(targets, fields[0])
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return targets, nil
+	return targets, scanner.Err()
 }
 
 func isTerminal(r io.Reader) bool {
@@ -170,8 +141,5 @@ func isTerminal(r io.Reader) bool {
 		return false
 	}
 	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
 }
