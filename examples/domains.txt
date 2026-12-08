@@ -1,0 +1,15 @@
+# Sample target list for certwatch
+# Usage:
+#   certwatch --file examples/domains.txt
+#   certwatch --file examples/domains.txt --quiet
+#   certwatch --file examples/domains.txt --json
+
+# Standard HTTPS hosts (default port 443)
+example.com
+github.com
+cloudflare.com
+go.dev
+
+# Explicit port or URL formats are also supported:
+# api.example.com:8443
+# https://status.example.com/health
