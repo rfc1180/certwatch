@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var version = "v0.1.0"
+var version = "v0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
