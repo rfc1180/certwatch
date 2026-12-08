@@ -340,3 +340,161 @@ func TestConnectionErrorExitCode(t *testing.T) {
 		t.Errorf("expected ✗ ERR in output:\n%s", stdout.String())
 	}
 }
+
+func TestWriteQuiet(t *testing.T) {
+	results := []Result{
+		{Target: "example.com", Host: "example.com", Status: StatusOK, DaysRemaining: 88, Issuer: "R11"},
+		{Target: "staging.example.com:8443", Host: "staging.example.com", Status: StatusWarn, DaysRemaining: 20, Issuer: "E5"},
+		{Target: "legacy.example.com", Host: "legacy.example.com", Status: StatusFail, DaysRemaining: -6, Issuer: "ZeroSSL RSA"},
+		{Target: "", Host: "fallback.example.com", Status: StatusOK, DaysRemaining: 45, Issuer: ""},
+		{Target: "down.example.com", Host: "down.example.com", Status: StatusError, Error: "connection refused"},
+	}
+
+	var buf bytes.Buffer
+	if err := WriteQuiet(&buf, results); err != nil {
+		t.Fatalf("WriteQuiet error: %v", err)
+	}
+
+	want := strings.Join([]string{
+		"example.com OK 88d R11",
+		"staging.example.com:8443 WARN 20d E5",
+		"legacy.example.com FAIL -6d ZeroSSL RSA",
+		"fallback.example.com OK 45d -",
+		"down.example.com ERROR - connection refused",
+	}, "\n") + "\n"
+
+	if got := buf.String(); got != want {
+		t.Errorf("WriteQuiet output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.Contains(buf.String(), "\x1b[") {
+		t.Errorf("WriteQuiet should not contain ANSI escape codes: %q", buf.String())
+	}
+}
+
+func TestQuietCLIMode(t *testing.T) {
+	ca := newTestCA(t, "Quiet Test CA")
+	now, day := time.Now().UTC(), 24*time.Hour
+	okSrv := newTLSServer(t, ca, certSpec{
+		cn: "ok.quiet.test", ips: []net.IP{loopbackIP}, notBefore: now.Add(-day), notAfter: now.Add(60 * day),
+	})
+	warnSrv := newTLSServer(t, ca, certSpec{
+		cn: "warn.quiet.test", ips: []net.IP{loopbackIP}, notBefore: now.Add(-day), notAfter: now.Add(20 * day),
+	})
+
+	runCLI := func(args []string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		return run(args, nil, &out, &errBuf), out.String(), errBuf.String()
+	}
+
+	okAddr := okSrv.Listener.Addr().String()
+	warnAddr := warnSrv.Listener.Addr().String()
+
+	code, out, errOut := runCLI([]string{"--quiet", okAddr, warnAddr})
+	if code != 0 {
+		t.Fatalf("--quiet exit=%d, want 0 (stderr=%s)", code, errOut)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("--quiet got %d lines, want 2:\n%s", len(lines), out)
+	}
+	if !strings.HasPrefix(lines[0], okAddr+" OK ") || !strings.HasSuffix(lines[0], "d Quiet Test CA") {
+		t.Errorf("unexpected OK quiet line: %q", lines[0])
+	}
+	if !strings.HasPrefix(lines[1], warnAddr+" WARN ") || !strings.HasSuffix(lines[1], "d Quiet Test CA") {
+		t.Errorf("unexpected WARN quiet line: %q", lines[1])
+	}
+
+	// --quiet with --strict exits 2 on warning
+	if code, _, errOut = runCLI([]string{"--quiet", "--strict", warnAddr}); code != 2 {
+		t.Errorf("--quiet --strict exit=%d, want 2 (stderr=%s)", code, errOut)
+	}
+
+	// --quiet conflicts with --json and --csv
+	for _, pair := range [][]string{{"--quiet", "--json", okAddr}, {"--quiet", "--csv", okAddr}} {
+		if code, _, _ = runCLI(pair); code != 1 {
+			t.Errorf("conflicting flags %v exit=%d, want 1", pair, code)
+		}
+	}
+}
+
+func TestNoColorAndTableColor(t *testing.T) {
+	cases := []struct {
+		name    string
+		isTTY   bool
+		noColor string
+		term    string
+		want    bool
+	}{
+		{"tty-default", true, "", "xterm-256color", true},
+		{"tty-no-color-1", true, "1", "xterm-256color", false},
+		{"tty-no-color-0", true, "0", "xterm-256color", false},
+		{"tty-dumb-term", true, "", "dumb", false},
+		{"non-tty", false, "", "xterm-256color", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NO_COLOR", tc.noColor)
+			t.Setenv("TERM", tc.term)
+			if got := colorEnabled(tc.isTTY); got != tc.want {
+				t.Errorf("colorEnabled(%v) with NO_COLOR=%q TERM=%q = %v, want %v",
+					tc.isTTY, tc.noColor, tc.term, got, tc.want)
+			}
+		})
+	}
+
+	if ColorEnabled(&bytes.Buffer{}) {
+		t.Errorf("ColorEnabled(bytes.Buffer) = true, want false")
+	}
+
+	now := time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC)
+	results := []Result{
+		{Target: "ok.test", Status: StatusOK, SubjectCN: "ok.test", Issuer: "R11", TLSVersion: "TLS 1.3", NotAfter: &now, DaysRemaining: 88, ChainLength: 2},
+		{Target: "warn.test", Status: StatusWarn, SubjectCN: "warn.test", Issuer: "R11", TLSVersion: "TLS 1.3", NotAfter: &now, DaysRemaining: 20, ChainLength: 2, Issues: []string{"expires in 20d (<= 30d)"}},
+		{Target: "fail.test", Status: StatusFail, SubjectCN: "fail.test", Issuer: "R11", TLSVersion: "TLS 1.2", NotAfter: &now, DaysRemaining: -3, ChainLength: 2, Issues: []string{"expired"}},
+		{Target: "err.test", Status: StatusError, Error: "connection refused"},
+	}
+
+	var plainBuf, colorBuf bytes.Buffer
+	if err := writeTable(&plainBuf, results, false); err != nil {
+		t.Fatalf("writeTable(plain) error: %v", err)
+	}
+	if err := writeTable(&colorBuf, results, true); err != nil {
+		t.Fatalf("writeTable(color) error: %v", err)
+	}
+
+	if strings.Contains(plainBuf.String(), "\x1b[") {
+		t.Errorf("plain table should not contain ANSI escapes:\n%s", plainBuf.String())
+	}
+
+	colored := colorBuf.String()
+	for _, want := range []string{
+		ansiGreen + "✓ OK" + ansiReset,
+		ansiYellow + "⚠ WARN" + ansiReset,
+		ansiRed + "✗ FAIL" + ansiReset,
+		ansiRed + "✗ ERR" + ansiReset,
+	} {
+		if !strings.Contains(colored, want) {
+			t.Errorf("colored table missing %q:\n%s", want, colored)
+		}
+	}
+
+	// Stripping ANSI codes from colored table must match plain table byte-for-byte (preserves alignment).
+	stripped := colored
+	for _, seq := range []string{ansiGreen, ansiYellow, ansiRed, ansiReset} {
+		stripped = strings.ReplaceAll(stripped, seq, "")
+	}
+	if stripped != plainBuf.String() {
+		t.Errorf("colored table alignment drifted from plain table:\nstripped:\n%s\nplain:\n%s", stripped, plainBuf.String())
+	}
+
+	// End-to-end NO_COLOR check through WriteTable
+	t.Setenv("NO_COLOR", "1")
+	var noColorBuf bytes.Buffer
+	if err := WriteTable(&noColorBuf, results); err != nil {
+		t.Fatalf("WriteTable with NO_COLOR error: %v", err)
+	}
+	if strings.Contains(noColorBuf.String(), "\x1b[") {
+		t.Errorf("WriteTable with NO_COLOR=1 emitted ANSI escapes:\n%s", noColorBuf.String())
+	}
+}
