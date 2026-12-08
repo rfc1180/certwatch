@@ -19,7 +19,7 @@ STATUS  TARGET                SUBJECT              ISSUER        TLS      EXPIRE
 - **Zero external dependencies** — built solely on Go's standard library (`crypto/tls`, `crypto/x509`).
 - **Concurrent bulk inspection** — check hundreds of hosts from arguments, a file (`--file`), or `stdin` while preserving input order.
 - **Deep certificate diagnostics** — inspects subject CN, SANs (DNS & IP), issuer, TLS version, cipher suite, validity window, days remaining, chain length, self-signed status, expiry, and hostname mismatches.
-- **CI / monitoring ready** — configurable `--warn-days`, `--fail-days`, and `--strict` exit codes, plus `--json` and `--csv` output.
+- **CI / monitoring ready** — configurable `--warn-days`, `--fail-days`, and `--strict` exit codes, plus `--quiet`, `--json`, and `--csv` output (honors [`NO_COLOR`](https://no-color.org/)).
 
 ## Install
 
@@ -48,13 +48,16 @@ go build -o certwatch .
 certwatch example.com api.example.com:8443
 
 # Read targets from a file (ignores blank lines and # comments)
-certwatch --file domains.txt --concurrency 20
+certwatch --file examples/domains.txt --concurrency 20
+
+# Compact one-line summary for scripts and cron jobs
+certwatch --file examples/domains.txt --quiet
 
 # Read targets from stdin and output JSON
 printf "example.com\napi.example.com:8443\n" | certwatch --json
 
 # Export to CSV
-certwatch --file domains.txt --csv > report.csv
+certwatch --file examples/domains.txt --csv > report.csv
 
 # Use as a CI / cron monitoring gate
 certwatch --file prod-domains.txt --warn-days 30 --fail-days 14 --strict
@@ -72,7 +75,10 @@ certwatch --file prod-domains.txt --warn-days 30 --fail-days 14 --strict
 | `--strict` | `false` | Exit with code `2` when warnings are present |
 | `--json` | `false` | Output results as a formatted JSON array |
 | `--csv` | `false` | Output results as RFC 4180 CSV |
+| `--quiet` | `false` | Output compact one-line summary (`<host> <status> <days>d <issuer>`) |
 | `--version` | `false` | Print version and exit |
+
+Table output highlights statuses with ANSI colors when writing to a terminal and disables colors automatically when `NO_COLOR` is set, `TERM=dumb`, or output is piped.
 
 ## Exit Codes
 
